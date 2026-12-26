@@ -180,9 +180,13 @@ behind cannot affect the others, and a new group replays history from the start.
 Consumers commit **after** processing, which makes delivery at-least-once. Two
 consequences are handled rather than assumed:
 
-- **Duplicates.** The analytics consumer deduplicates on `(partition, offset)`
-  with `ON CONFLICT DO NOTHING`, so redelivery is a no-op. Delivery stays
-  at-least-once; the *effect* becomes exactly-once.
+- **Duplicates.** Each dispatch gets a UUID `event_id`, stored in its outbox row.
+  If the relay crashes after publishing but before marking the row, it publishes
+  the event again at a new offset with the same `event_id`. The analytics consumer
+  has a unique constraint on `event_id`, and one on `(partition, offset)` for
+  redelivered messages, so each dispatch is counted once. Messages sent before
+  `event_id` existed are only covered by the second. **The audit and notification
+  consumers do not deduplicate:** a resent event is logged and notified twice.
 - **Poison messages.** A message that can never be processed would otherwise
   wedge its partition forever and block every valid event queued behind it —
   invisibly, since a partition with no committed offset reports no lag.
@@ -301,10 +305,10 @@ Or drive the suite directly:
 docker compose up -d db redis kafka
 docker compose up kafka-init --exit-code-from kafka-init
 alembic upgrade head
-pytest -q                                    # 79 tests
+pytest -q                                    # 84 tests
 ```
 
-**79 tests**, of which 55 are integration — they run against real Postgres and
+**84 tests**, of which 60 are integration — they run against real Postgres and
 Redis rather than mocks, covering the dispatch lifecycle, the state machine,
 authentication, token revocation, the per-role authorization matrix, read
 scoping, and idempotent retries; one produces and consumes against a real
@@ -316,6 +320,8 @@ pure functions and do not need infrastructure to be worth testing.
 | File | Covers |
 |---|---|
 | `test_orders.py` | order lifecycle, dispatch, state machine, idempotent retries |
+| `test_cancel_dispatch_race.py` | cancel and dispatch competing for one order, in both lock orders |
+| `test_event_dedup.py` | a resent event is counted once; messages without an `event_id` still count |
 | `test_auth.py` | registration, login, the authn-vs-authz split, actor guards, logout revoking one token and not the user |
 | `test_scoping_and_idempotency.py` | per-role read scoping, cross-tenant key isolation |
 | `test_rider_location_auth.py` | the dispatch-integrity guard, including a hijack attempt |
@@ -375,11 +381,6 @@ measures the limiter, not the app.
 
 - **[`docs/RUN.md`](docs/RUN.md)** — running it, testing it, load-testing it,
   and the two gotchas that waste an afternoon.
-- **[`docs/INTERVIEW_PREP.md`](docs/INTERVIEW_PREP.md)** — the design decisions
-  and the audit: what was wrong here, and what I did about it.
-- **[`docs/INTERVIEW_NOTES.md`](docs/INTERVIEW_NOTES.md)** — the fundamentals
-  behind those decisions: rate-limiting algorithms, Redis, Postgres wiring,
-  auth/JWT, and Kafka's delivery semantics.
 
 ---
 

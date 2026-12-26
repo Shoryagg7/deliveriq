@@ -38,7 +38,7 @@ board mid-demo.
 ## Prove it works
 
 ```bash
-pytest -q                    # 79 tests: auth boundaries, dispatch, idempotency, config
+pytest -q                    # 84 tests: auth boundaries, dispatch, idempotency, config
 ./scripts/verify.sh          # 16 checks — deps, lint, tests, then live 401/403s
                              #   against a real server, incl. a forged token rejected
 python -m scripts.race_test  # 15 concurrent dispatches at 3 replicas → zero duplicates

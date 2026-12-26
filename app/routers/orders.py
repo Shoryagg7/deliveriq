@@ -23,14 +23,11 @@ router = APIRouter(prefix="/orders", tags=["orders"])
 
 
 def _visible_orders(query, user: User):
-    """Narrow a query to what this caller is allowed to see (G03).
+    """Narrow a query to what this caller may see: ops everything, a rider their
+    assigned orders, a customer their own.
 
-    Applied as a WHERE clause rather than a post-filter, so a customer's listing
-    never loads another customer's row into memory in the first place.
-
-        ops       — everything
-        rider     — only orders assigned to them
-        customer  — only their own
+    A WHERE clause rather than a post-filter, so another customer's rows are never
+    loaded at all.
     """
     if user.role == UserRole.OPS.value:
         return query
@@ -49,13 +46,8 @@ def create_order(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """The caller places an order AS THEMSELVES (G02).
-
-    `customer_id` is taken from the verified token, not the body. Accepting it
-    from the client meant anyone could place an order under any customer id —
-    and left the system with no trustworthy notion of ownership at all, which is
-    what every read-scoping rule below depends on.
-    """
+    """Place an order as the caller. `customer_id` comes from the verified token,
+    never the body, or anyone could order under another customer's id."""
     new_order = Order(**order.model_dump(), customer_id=user.id)
     db.add(new_order)
     db.commit()
@@ -69,12 +61,8 @@ def get_order(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """404 for an order the caller may not see, not 403.
-
-    Deliberate: 403 would confirm the order EXISTS, letting anyone enumerate
-    order ids one request at a time. Here — unlike the rider-location guard —
-    hiding existence is the stronger answer, because the id alone is the secret.
-    """
+    """404, not 403, for an order the caller may not see: a 403 would confirm it
+    exists and let anyone enumerate order ids."""
     order = _visible_orders(db.query(Order), user).filter(Order.id == order_id).first()
     if not order:
         raise OrderNotFound(f"Order {order_id} not found")
@@ -98,13 +86,9 @@ def dispatch_order(
     db: Session = Depends(get_db),
     _: User = Depends(require_ops),
 ):
-    """OPS ONLY. Dispatch assigns work to a courier — it is a fleet
-    operation, not something the customer who placed the order or the rider
-    who wants it may trigger for themselves. A rider able to call this could
-    farm assignments; a customer could jump the queue."""
-    # Outcome is labelled, not just counted: "dispatch rate dropped" is useless
-    # on its own — no_rider_available (supply problem) and no_pending_orders
-    # (demand problem) need opposite responses at 3am.
+    """Ops only: a rider could farm assignments and a customer could jump the queue."""
+    # Labelled by outcome, because no riders (supply) and no orders (demand) need
+    # opposite responses.
     with dispatch_duration_seconds.time():
         try:
             result = pick_next_order(db)
@@ -129,21 +113,25 @@ def update_status(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    order = db.query(Order).filter(Order.id == order_id).first()
+    # Lock BEFORE checking the status. Without it, dispatch can assign the order
+    # between our read and our commit: we cancel it without seeing the rider,
+    # who then stays BUSY forever. Unlike dispatch this waits rather than using
+    # SKIP LOCKED, because the caller asked for this order and not any order.
+    # Lock order is order row, then rider row, the same as pick_next_order.
+    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
     if not order:
         raise OrderNotFound(f"Order {order_id} not found")
     current = OrderStatus(order.status)  # str from DB → enum
-    # TWO orthogonal guards, both required:
-    #   is this move legal?        PENDING → DELIVERED is not
-    #   may THIS caller make it?   a customer marking their own order delivered
-    #                              is a legal move by the wrong actor
+    # Two separate guards: may THIS caller make the move, and is the move legal?
     assert_may_change_status(user, order, body.status)
     transition(current, body.status)  # validate; raises InvalidTransition if illegal
     order.status = body.status.value  # type: ignore # enum → str for the DB
     # terminal states free the assigned rider + put them back in the index
     reindex = None
     if body.status in (OrderStatus.DELIVERED, OrderStatus.CANCELLED) and order.rider_id:  # type: ignore
-        rider = db.query(Rider).filter(Rider.id == order.rider_id).first()
+        rider = (
+            db.query(Rider).filter(Rider.id == order.rider_id).with_for_update().first()
+        )
         if rider:
             rider.status = "AVAILABLE"  # type: ignore
             if body.status == OrderStatus.DELIVERED:

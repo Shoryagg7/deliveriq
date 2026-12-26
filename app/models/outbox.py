@@ -9,17 +9,14 @@ from app.core.database import Base
 class OutboxEvent(Base):
     """One event, written inside the SAME transaction as the state it describes.
 
-    This closes the dual-write hole. Previously dispatch committed the order and
-    then published to Kafka — two systems, no shared transaction — so a crash in
-    the gap left the order assigned and the event gone forever.
+    Publishing to Kafka after the commit could lose the event in a crash between
+    the two. As a row, it commits atomically with the order and the rider, and a
+    relay publishes it afterwards, delayed by at most the poll interval plus any
+    backlog.
 
-    Now the event is a row. It commits atomically with the order and the rider,
-    and a separate relay publishes it afterwards. The relay may publish the same
-    row twice if it dies between publishing and marking; that is at-least-once,
-    which the consumers already dedupe on `(partition, offset)`.
-
-    The trade is honest: the event is no longer lost, but it is no longer
-    instant either — it is delayed by the relay's poll interval.
+    The relay may publish a row twice if it dies before marking it. Both copies
+    carry the event_id stored in `payload`, which analytics deduplicates on. The
+    audit and notification consumers do not deduplicate.
     """
 
     __tablename__ = "outbox"

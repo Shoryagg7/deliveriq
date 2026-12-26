@@ -1,6 +1,7 @@
 # app/services/dispatch.py
 import json
 import time
+import uuid
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -20,24 +21,15 @@ from app.services.order_state import transition
 AGING_WEIGHT = 10  # priority points per minute waited — tune this
 MAX_ORDERS_SCANNED = 20
 
-# How many orders one dispatch call will try before giving up.
-#
-# Found by load-testing the CLAIM path (the old benchmark only measured a plain
-# INSERT and could never have surfaced this). With a large backlog and no free
-# riders, every call walked the ENTIRE pending set before returning 409 — 1,730
-# orders scanned to answer "nobody is available", which put dispatch p99 at 11s
-# and held row locks the whole way.
-#
-# If the top N by priority all have no claimable rider, that is a SUPPLY
-# problem, and scanning further will not conjure one. Answer fast instead. The
-# cost is a rare false 409 when the only free rider is far down the queue —
-# cheap, because the caller simply dispatches again.
+# How many orders one dispatch call tries before giving up. Unbounded, a backlog
+# with no free riders was scanned in full just to answer 409: 1,730 orders and a
+# p99 of 11s in a load test, holding row locks throughout. The cost is a rare
+# false 409 when the only free rider suits an order further down; callers retry.
 
 
 # priority = value + minutes_waited * AGING_WEIGHT, expressed in SQL.
-# `timezone('UTC', now())` yields a naive UTC timestamp, matching how
-# created_at is stored — subtracting a tz-aware value from a naive column is a
-# silent hour-offset bug waiting to happen.
+# created_at is stored as naive UTC, so now() is converted to match. Mixing in a
+# tz-aware value would silently shift every age by the server's UTC offset.
 _PRIORITY = Order.value + (
     func.extract("epoch", func.timezone("UTC", func.now()) - Order.created_at)
     / 60.0
@@ -47,15 +39,12 @@ _PRIORITY = Order.value + (
 def _claim_best_order(db: Session, skip_ids: set[int]):
     """Lock the highest-priority claimable PENDING order, or return None.
 
-    The ordering lives in the DATABASE now. It used to load every pending order
-    and rebuild an in-process heap on each call — O(n log n) per dispatch, where
-    the heap build dominated the O(log n) pop, and n grows with the backlog.
-    `ORDER BY ... LIMIT 1` lets Postgres walk an index and stop at the first row
-    it can lock, so the work no longer scales with how far behind you are.
+    Postgres sorts ALL pending orders on every call. The priority depends on
+    now(), so no index can hold it, and the cost grows with the backlog. LIMIT 1
+    bounds what is returned and locked, not what is sorted.
 
-    SKIP LOCKED does the contention handling: a row another replica holds is
-    invisible rather than blocking, so a contested dispatch degrades into
-    "take the next one" instead of queueing behind a lock.
+    SKIP LOCKED makes a contested dispatch take the next order instead of
+    queueing behind another replica's lock.
     """
     q = db.query(Order).filter(Order.status == OrderStatus.PENDING.value)
     if skip_ids:
@@ -130,21 +119,22 @@ def pick_next_order(db: Session):
         winner.rider_id = rider_id  # type: ignore
         rider.status = "BUSY"  # type: ignore
 
-        # THE OUTBOX WRITE — inside the transaction, not after it.
-        #
-        # Publishing to Kafka after db.commit() was the dual-write hole: two
-        # systems, no shared transaction, so a crash in the gap left the order
-        # assigned and the event gone forever. Writing the event as a ROW makes
-        # it commit atomically with the order and the rider. The relay publishes
-        # it afterwards; if the relay dies mid-publish it republishes, which is
-        # at-least-once — already absorbed by the consumers' dedupe on
-        # (partition, offset).
+        # Write the event as a row in THIS transaction. Publishing to Kafka after
+        # the commit could lose it in a crash between the two. The relay sends it
+        # later and may send it twice; analytics drops the copy by event_id.
         db.add(
             OutboxEvent(
                 topic=Topic.ORDER_DISPATCHED.value,
                 key=str(order_id),
                 payload=json.dumps(
-                    {"order_id": order_id, "rider_id": rider_id, "ts": time.time()}
+                    {
+                        # Created here, not in the relay: a resend must carry
+                        # the SAME id for analytics to recognise it.
+                        "event_id": str(uuid.uuid4()),
+                        "order_id": order_id,
+                        "rider_id": rider_id,
+                        "ts": time.time(),
+                    }
                 ),
             )
         )
