@@ -1,11 +1,8 @@
 """
 Analytics worker — group `analytics`.
 
-Same topic and same events as `notifications`, but a different group.id, so it
-gets its OWN full copy with its OWN committed offsets. It can be down for an
-hour, come back, and catch up from where it committed — while `notifications`
-never notices. That is the thing Redis Pub/Sub could not do: pub/sub is
-broadcast-and-forget, so a subscriber that is down misses the message forever.
+Its own group.id gives it its own copy of every event and its own offsets, so it
+can be down for an hour and catch up without affecting the other consumers.
 """
 
 import logging
@@ -29,10 +26,12 @@ CONSUMER_GROUP = "analytics"
 def handle_event(payload: dict, msg: Message) -> None:
     """Persist one dispatch fact, idempotently.
 
-    ON CONFLICT DO NOTHING against the (partition, offset) unique constraint:
-    a redelivered message inserts zero rows instead of double-counting. Doing
-    the dedupe in ONE statement matters — a SELECT-then-INSERT would race a
-    second worker on the same group and both would decide the row was absent.
+    A row that conflicts on either unique constraint is skipped:
+      event_id             the event was published twice, at different offsets
+      (partition, offset)  the same Kafka message was delivered twice; the only
+                           protection for old messages, which have no event_id
+
+    It is ONE statement because SELECT-then-INSERT would race a second worker.
 
     Raising here routes the message to the DLQ.
     """

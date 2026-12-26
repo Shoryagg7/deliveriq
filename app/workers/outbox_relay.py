@@ -3,15 +3,14 @@
 Dispatch writes events as rows inside its own transaction. This process polls
 for unpublished rows, publishes them to Kafka, and marks them done.
 
-Ordering of the two steps is the whole design, and it mirrors the consumer's
-commit placement:
+The order of the steps matters:
 
     publish -> wait for the broker's ack -> THEN mark published
 
-Marking first would lose the event on a crash in the gap — the same hole the
-outbox exists to close, moved one layer down. Publishing first means a crash
-before the mark republishes the event: at-least-once, which the consumers
-already dedupe on `(partition, offset)`.
+Marking first would lose the event on a crash in the gap. Publishing first means
+a crash sends it again, at a new Kafka offset but with the same event_id.
+Analytics drops the copy. Audit writes a second line and notifications notifies
+twice, because neither deduplicates.
 
 `FOR UPDATE SKIP LOCKED` on the claim so several relays can run without two of
 them grabbing the same row — the same protocol dispatch uses on orders.
@@ -65,9 +64,8 @@ def drain_once() -> int:
             publish_event(row.topic, json.loads(row.payload), key=row.key)
             row.attempts = (row.attempts or 0) + 1
 
-        # BLOCK until the broker acks every message in this batch. Marking rows
-        # published on an unconfirmed send is exactly the data loss this whole
-        # mechanism exists to prevent.
+        # Block until the broker acks the whole batch: marking an unconfirmed
+        # send as published would lose the event.
         undelivered = flush_producer(FLUSH_TIMEOUT)
         if undelivered:
             db.rollback()

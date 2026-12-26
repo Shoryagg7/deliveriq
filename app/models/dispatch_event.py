@@ -7,19 +7,15 @@ from app.core.database import Base
 
 
 class DispatchEvent(Base):
-    """What the `analytics` consumer group writes — one row per event CONSUMED.
+    """What the `analytics` consumer group writes: one row per dispatch.
 
-    At-least-once means the SAME message is redelivered after a crash between
-    processing and commit. (partition, offset) uniquely identifies a message in
-    Kafka, so a unique constraint on that pair turns redelivery into a no-op:
-    the consumer stays at-least-once, the effect becomes exactly-once. That is
-    what "effectively-once" means — you don't get it from a broker setting, you
-    get it by making the write idempotent.
+    Delivery is at-least-once, so the write has to be idempotent. Two keys cover
+    two kinds of duplicate:
+      event_id             the same dispatch published twice (relay crash), which
+                           gives two messages at different offsets
+      (partition, offset)  the same message redelivered (consumer crash)
 
-    Note the limit: this dedupes redelivery of one message. It does NOT dedupe
-    the same real-world fact PUBLISHED twice (a producer retry creating a second
-    message at a different offset) — that needs an event_id inside the payload.
-    Different problem, different key.
+    Events sent before event_id existed have only the second protection.
     """
 
     __tablename__ = "dispatch_events"
