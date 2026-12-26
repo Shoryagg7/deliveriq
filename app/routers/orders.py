@@ -129,7 +129,12 @@ def update_status(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    order = db.query(Order).filter(Order.id == order_id).first()
+    # Lock BEFORE checking the status. Without it, dispatch can assign the order
+    # between our read and our commit: we cancel it without seeing the rider,
+    # who then stays BUSY forever. Unlike dispatch this waits rather than using
+    # SKIP LOCKED, because the caller asked for this order and not any order.
+    # Lock order is order row, then rider row, the same as pick_next_order.
+    order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
     if not order:
         raise OrderNotFound(f"Order {order_id} not found")
     current = OrderStatus(order.status)  # str from DB → enum
@@ -143,7 +148,9 @@ def update_status(
     # terminal states free the assigned rider + put them back in the index
     reindex = None
     if body.status in (OrderStatus.DELIVERED, OrderStatus.CANCELLED) and order.rider_id:  # type: ignore
-        rider = db.query(Rider).filter(Rider.id == order.rider_id).first()
+        rider = (
+            db.query(Rider).filter(Rider.id == order.rider_id).with_for_update().first()
+        )
         if rider:
             rider.status = "AVAILABLE"  # type: ignore
             if body.status == OrderStatus.DELIVERED:
