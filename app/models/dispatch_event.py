@@ -1,7 +1,7 @@
 # app/models/dispatch_event.py
 from datetime import UTC, datetime
 
-from sqlalchemy import Column, DateTime, Integer, UniqueConstraint
+from sqlalchemy import Column, DateTime, Integer, UniqueConstraint, Uuid
 
 from app.core.database import Base
 
@@ -25,9 +25,12 @@ class DispatchEvent(Base):
     __tablename__ = "dispatch_events"
     __table_args__ = (
         UniqueConstraint("kafka_partition", "kafka_offset", name="uq_dispatch_event_msg"),
+        UniqueConstraint("event_id", name="uq_dispatch_event_event_id"),
     )
 
     id = Column(Integer, primary_key=True, index=True)
+    # NULL for events sent before event_id existed. NULLs never conflict.
+    event_id = Column(Uuid, nullable=True)
     order_id = Column(Integer, nullable=False, index=True)
     rider_id = Column(Integer, nullable=False)
     dispatched_at = Column(DateTime, nullable=False)  # producer's ts

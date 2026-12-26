@@ -9,6 +9,7 @@ broadcast-and-forget, so a subscriber that is down misses the message forever.
 """
 
 import logging
+import uuid
 from datetime import UTC, datetime
 
 from confluent_kafka import Message
@@ -35,9 +36,11 @@ def handle_event(payload: dict, msg: Message) -> None:
 
     Raising here routes the message to the DLQ.
     """
+    event_id = payload.get("event_id")  # absent in messages sent by older versions
     stmt = (
         insert(DispatchEvent)
         .values(
+            event_id=uuid.UUID(event_id) if event_id else None,
             order_id=payload["order_id"],
             rider_id=payload["rider_id"],
             dispatched_at=datetime.fromtimestamp(payload["ts"], UTC).replace(
@@ -47,7 +50,7 @@ def handle_event(payload: dict, msg: Message) -> None:
             kafka_partition=msg.partition(),
             kafka_offset=msg.offset(),
         )
-        .on_conflict_do_nothing(constraint="uq_dispatch_event_msg")
+        .on_conflict_do_nothing()  # no target: either unique constraint counts
     )
 
     db = SessionLocal()

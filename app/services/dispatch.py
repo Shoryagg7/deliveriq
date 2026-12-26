@@ -1,6 +1,7 @@
 # app/services/dispatch.py
 import json
 import time
+import uuid
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -144,7 +145,14 @@ def pick_next_order(db: Session):
                 topic=Topic.ORDER_DISPATCHED.value,
                 key=str(order_id),
                 payload=json.dumps(
-                    {"order_id": order_id, "rider_id": rider_id, "ts": time.time()}
+                    {
+                        # Created here, not in the relay: a resend must carry
+                        # the SAME id for analytics to recognise it.
+                        "event_id": str(uuid.uuid4()),
+                        "order_id": order_id,
+                        "rider_id": rider_id,
+                        "ts": time.time(),
+                    }
                 ),
             )
         )
